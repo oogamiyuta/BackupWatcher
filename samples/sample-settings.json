@@ -1,0 +1,1 @@
+{"CheckIntervalMinutes":60,"CloseToTray":true,"NotifyOnAlert":true,"StartMinimized":false,"Targets":[{"Enabled":true,"Id":"sample000000000000000000000001","MinFreePercent":10,"Name":"外付けHDDバックアップ","Path":"D:\\BackupSample","StaleDays":3}]}
