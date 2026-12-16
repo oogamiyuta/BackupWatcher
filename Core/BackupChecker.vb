@@ -1,6 +1,8 @@
 Imports System.Globalization
 Imports System.IO
+Imports System.IO.Compression
 Imports System.Text
+Imports System.Threading
 
 ''' <summary>
 ''' バックアップ鮮度・容量の確認ロジック。UIから分離し、selftestで検証する。
@@ -17,15 +19,41 @@ Public Module BackupChecker
     Public Function EvaluateAlerts(target As WatchTarget, exists As Boolean,
                                    lastUpdate As DateTime?, now As DateTime,
                                    freePercent As Double?) As List(Of AlertItem)
+        Return EvaluateAlerts(target, exists, lastUpdate, now, freePercent,
+                              rootReachable:=True, latestFile:=Nothing,
+                              previousFile:=Nothing, zipProblem:="")
+    End Function
+
+    ''' <summary>
+    ''' 異常判定(拡張)。rootReachable=Falseなら鮮度超過ではなく「到達不可」として
+    ''' 区別し、最新ファイルの実体異常(0バイト・最小サイズ・急減・ZIP破損)も判定する。
+    ''' 実行予定曜日が設定されていれば、単純な経過日数ではなく
+    ''' 直近の予定時刻+許容遅延を基準に鮮度を判定する(週末の誤報防止)。
+    ''' </summary>
+    Public Function EvaluateAlerts(target As WatchTarget, exists As Boolean,
+                                   lastUpdate As DateTime?, now As DateTime,
+                                   freePercent As Double?,
+                                   rootReachable As Boolean,
+                                   latestFile As LatestFileInfo,
+                                   previousFile As LatestFileInfo,
+                                   zipProblem As String) As List(Of AlertItem)
         Dim alerts As New List(Of AlertItem)()
         If target Is Nothing Then Return alerts
         Dim displayName = If(String.IsNullOrWhiteSpace(target.Name), "(名前なし)", target.Name.Trim())
 
         If Not exists Then
-            alerts.Add(New AlertItem With {
-                .TargetId = target.Id, .TargetName = displayName,
-                .Kind = AlertKind.Missing,
-                .Message = displayName & ": 監視先が見つかりません(" & target.Path & ")"})
+            If Not rootReachable Then
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.Unreachable,
+                    .Message = displayName &
+                        ": 監視先へ到達できません(NAS・ドライブ未接続の可能性があります)"})
+            Else
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.Missing,
+                    .Message = displayName & ": 監視先が見つかりません(" & target.Path & ")"})
+            End If
             Return alerts
         End If
 
@@ -34,6 +62,19 @@ Public Module BackupChecker
                 .TargetId = target.Id, .TargetName = displayName,
                 .Kind = AlertKind.NoFiles,
                 .Message = displayName & ": ファイルが見つかりません(更新なし)"})
+        ElseIf HasSchedule(target) Then
+            Dim expected = LatestExpectedRun(target, now)
+            If expected.HasValue AndAlso
+               now > expected.Value.AddHours(Math.Max(0.0, target.ScheduleGraceHours)) AndAlso
+               lastUpdate.Value < expected.Value.AddHours(-ScheduleEarlyWindowHours) Then
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.Stale,
+                    .Message = displayName & ": 予定(" &
+                        expected.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) &
+                        ")分のバックアップがありません(最終更新 " &
+                        lastUpdate.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) & ")"})
+            End If
         ElseIf target.StaleDays > 0 Then
             Dim ageDays = (now - lastUpdate.Value).TotalDays
             If ageDays >= target.StaleDays Then
@@ -44,6 +85,45 @@ Public Module BackupChecker
                         Math.Floor(ageDays).ToString(CultureInfo.InvariantCulture) &
                         "日間更新なし(最終更新 " &
                         lastUpdate.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) & ")"})
+            End If
+        End If
+
+        ' --- 最新ファイルの実体異常(鮮度が新しくても見逃さない) ---
+        If latestFile IsNot Nothing Then
+            If latestFile.SizeBytes <= 0 Then
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.ZeroByte,
+                    .Message = displayName & ": 最新バックアップが0バイトです(" &
+                        IO.Path.GetFileName(latestFile.Path) & ")"})
+            ElseIf target.MinLatestSizeBytes > 0 AndAlso
+                   latestFile.SizeBytes < target.MinLatestSizeBytes Then
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.TooSmall,
+                    .Message = displayName & ": 最新バックアップが小さすぎます(" &
+                        FormatBytes(latestFile.SizeBytes) & " < 最小 " &
+                        FormatBytes(target.MinLatestSizeBytes) & ")"})
+            End If
+            If latestFile.SizeBytes > 0 AndAlso previousFile IsNot Nothing AndAlso
+               previousFile.SizeBytes > 0 AndAlso target.ShrinkThresholdPercent > 0 Then
+                Dim ratioPercent = latestFile.SizeBytes * 100.0 / previousFile.SizeBytes
+                If ratioPercent < target.ShrinkThresholdPercent Then
+                    alerts.Add(New AlertItem With {
+                        .TargetId = target.Id, .TargetName = displayName,
+                        .Kind = AlertKind.SizeShrunk,
+                        .Message = displayName & ": 最新バックアップのサイズが急減しています(" &
+                            FormatBytes(previousFile.SizeBytes) & " -> " &
+                            FormatBytes(latestFile.SizeBytes) & "、前回の" &
+                            FormatPercent(ratioPercent) & ")"})
+                End If
+            End If
+            If Not String.IsNullOrEmpty(zipProblem) Then
+                alerts.Add(New AlertItem With {
+                    .TargetId = target.Id, .TargetName = displayName,
+                    .Kind = AlertKind.CorruptArchive,
+                    .Message = displayName & ": 最新バックアップ(ZIP)が壊れている可能性があります(" &
+                        zipProblem & ")"})
             End If
         End If
 
@@ -58,6 +138,101 @@ Public Module BackupChecker
         End If
 
         Return alerts
+    End Function
+
+    ''' <summary>予定時刻より少し早く始まったバックアップも予定分として認める幅(時間)。</summary>
+    Public Const ScheduleEarlyWindowHours As Double = 2.0
+
+    ''' <summary>実行予定曜日が設定されているか。</summary>
+    Public Function HasSchedule(target As WatchTarget) As Boolean
+        Return target IsNot Nothing AndAlso target.ScheduleDays IsNot Nothing AndAlso
+               target.ScheduleDays.Any(Function(d) d >= 0 AndAlso d <= 6)
+    End Function
+
+    ''' <summary>予定時刻文字列(HH:mm)を解析する。不正ならFalse。</summary>
+    Public Function TryParseScheduleTime(text As String, ByRef hour As Integer,
+                                         ByRef minute As Integer) As Boolean
+        hour = 0 : minute = 0
+        If String.IsNullOrWhiteSpace(text) Then Return False
+        Dim parts = text.Trim().Split(":"c)
+        If parts.Length <> 2 Then Return False
+        If Not Integer.TryParse(parts(0), NumberStyles.None,
+                                CultureInfo.InvariantCulture, hour) Then Return False
+        If Not Integer.TryParse(parts(1), NumberStyles.None,
+                                CultureInfo.InvariantCulture, minute) Then Return False
+        Return hour >= 0 AndAlso hour <= 23 AndAlso minute >= 0 AndAlso minute <= 59
+    End Function
+
+    ''' <summary>
+    ''' now以前で直近の実行予定時刻。予定曜日がなければNothing。
+    ''' 例: 月〜金22:00設定で月曜朝なら、金曜22:00が直近の予定になる。
+    ''' </summary>
+    Public Function LatestExpectedRun(target As WatchTarget, now As DateTime) As DateTime?
+        If Not HasSchedule(target) Then Return Nothing
+        Dim hour As Integer, minute As Integer
+        If Not TryParseScheduleTime(target.ScheduleTime, hour, minute) Then Return Nothing
+        For daysAgo = 0 To 14
+            Dim day = now.Date.AddDays(-daysAgo)
+            If Not target.ScheduleDays.Contains(CInt(day.DayOfWeek)) Then Continue For
+            Dim candidate = day.AddHours(hour).AddMinutes(minute)
+            If candidate <= now Then Return candidate
+        Next
+        Return Nothing
+    End Function
+
+    ''' <summary>UNCパス(\\server\share\...)かどうか。</summary>
+    Public Function IsUncPath(path As String) As Boolean
+        Return Not String.IsNullOrWhiteSpace(path) AndAlso
+               path.TrimStart().StartsWith("\\", StringComparison.Ordinal)
+    End Function
+
+    ''' <summary>
+    ''' 監視先のルート(ドライブ/共有)へ到達できるか。
+    ''' ドライブ文字はDriveInfo.IsReady、UNCは共有ルートの存在で判定する。
+    ''' 相対パスや通常フォルダは到達可能として扱う(見つからなければMissing)。
+    ''' </summary>
+    Public Function IsRootReachable(path As String) As Boolean
+        Try
+            If String.IsNullOrWhiteSpace(path) Then Return False
+            Dim trimmed = path.Trim()
+            If IsUncPath(trimmed) Then
+                Dim root = IO.Path.GetPathRoot(trimmed)
+                If String.IsNullOrEmpty(root) Then Return False
+                Return Directory.Exists(root)
+            End If
+            Dim fullRoot = IO.Path.GetPathRoot(IO.Path.GetFullPath(trimmed))
+            If String.IsNullOrEmpty(fullRoot) Then Return True
+            Dim drive As New DriveInfo(fullRoot)
+            Return drive.IsReady
+        Catch
+            Return False
+        End Try
+    End Function
+
+    ''' <summary>
+    ''' 最新ファイルがZIPの場合の整合性確認。問題なければ空文字、
+    ''' 開けない/エントリ0件なら理由を返す。ZIP以外は空文字。
+    ''' </summary>
+    Public Function CheckZipIntegrity(filePath As String) As String
+        Try
+            If String.IsNullOrWhiteSpace(filePath) Then Return ""
+            If Not String.Equals(IO.Path.GetExtension(filePath), ".zip",
+                                 StringComparison.OrdinalIgnoreCase) Then Return ""
+            If Not File.Exists(filePath) Then Return ""
+            Using stream = File.OpenRead(filePath)
+                Using archive As New ZipArchive(stream, ZipArchiveMode.Read)
+                    If archive.Entries.Count = 0 Then Return "エントリが0件です"
+                End Using
+            End Using
+            Return ""
+        Catch ex As InvalidDataException
+            Return "ZIPとして開けません"
+        Catch ex As IOException
+            ' 書き込み中などで開けない場合は破損と断定しない
+            Return ""
+        Catch ex As Exception
+            Return "ZIPとして開けません"
+        End Try
     End Function
 
     ''' <summary>
@@ -92,6 +267,59 @@ Public Module BackupChecker
         Return latest
     End Function
 
+    ''' <summary>
+    ''' 最新ファイルと2番目に新しいファイルの情報(サイズ急減の比較用)。
+    ''' 見つからなければどちらもNothing。
+    ''' </summary>
+    Public Sub FindLatestFiles(path As String,
+                               ByRef latest As LatestFileInfo,
+                               ByRef previous As LatestFileInfo)
+        latest = Nothing
+        previous = Nothing
+        If String.IsNullOrWhiteSpace(path) Then Return
+        Dim foundLatest As LatestFileInfo = Nothing
+        Dim foundPrevious As LatestFileInfo = Nothing
+        Dim consider As Action(Of String) =
+            Sub(filePath)
+                Try
+                    Dim info As New FileInfo(filePath)
+                    Dim item As New LatestFileInfo With {
+                        .Path = filePath,
+                        .LastWriteTime = info.LastWriteTime,
+                        .SizeBytes = info.Length}
+                    If foundLatest Is Nothing OrElse item.LastWriteTime > foundLatest.LastWriteTime Then
+                        foundPrevious = foundLatest
+                        foundLatest = item
+                    ElseIf foundPrevious Is Nothing OrElse
+                           item.LastWriteTime > foundPrevious.LastWriteTime Then
+                        foundPrevious = item
+                    End If
+                Catch
+                    ' 読めないファイルは飛ばす
+                End Try
+            End Sub
+        If File.Exists(path) Then
+            consider(path)
+            latest = foundLatest
+            previous = foundPrevious
+            Return
+        End If
+        If Not Directory.Exists(path) Then Return
+        Dim count As Integer = 0
+        Try
+            For Each filePath In Directory.EnumerateFiles(
+                    path, "*", SearchOption.AllDirectories)
+                count += 1
+                If count > MaxScanFiles Then Exit For
+                consider(filePath)
+            Next
+        Catch
+            ' 走査途中のエラーでは、そこまでの結果を返す
+        End Try
+        latest = foundLatest
+        previous = foundPrevious
+    End Sub
+
     ''' <summary>監視先が属するドライブ(または共有)の容量。取得できなければNothing。</summary>
     Public Function GetDriveSpace(path As String) As DriveSpaceInfo
         Try
@@ -108,17 +336,62 @@ Public Module BackupChecker
         End Try
     End Function
 
-    ''' <summary>監視先1件を確認する。</summary>
+    ''' <summary>監視先1件を確認する。到達不可の場合は設定回数だけ再試行してから通知対象にする。</summary>
     Public Function Check(target As WatchTarget, now As DateTime) As CheckResult
+        Return Check(target, now, Nothing, Nothing, Nothing)
+    End Function
+
+    ''' <summary>
+    ''' 確認(差し替え口付き)。existsProbe/rootProbe/sleepActionを渡すと
+    ''' selftestで実NAS・実待機なしに再試行を検証できる。
+    ''' </summary>
+    Public Function Check(target As WatchTarget, now As DateTime,
+                          existsProbe As Func(Of String, Boolean),
+                          rootProbe As Func(Of String, Boolean),
+                          sleepAction As Action(Of TimeSpan)) As CheckResult
         Dim result As New CheckResult With {.Target = target, .CheckedAt = now}
         If target Is Nothing Then
             result.ErrorMessage = "監視先が指定されていません"
             Return result
         End If
+        Dim existsOf As Func(Of String, Boolean) = existsProbe
+        If existsOf Is Nothing Then
+            existsOf = Function(p) File.Exists(p) OrElse Directory.Exists(p)
+        End If
+        Dim rootOf As Func(Of String, Boolean) = rootProbe
+        If rootOf Is Nothing Then rootOf = Function(p) IsRootReachable(p)
+        Dim sleep As Action(Of TimeSpan) = sleepAction
+        If sleep Is Nothing Then sleep = Sub(span) Thread.Sleep(span)
         Try
-            result.Exists = File.Exists(target.Path) OrElse Directory.Exists(target.Path)
+            result.Exists = existsOf(target.Path)
+            Dim rootReachable = result.Exists OrElse rootOf(target.Path)
+            ' 到達不可なら、数分間隔で設定回数だけ再試行してから異常にする
+            Dim retryLimit = Math.Max(0, Math.Min(10, target.UnreachableRetryCount))
+            While Not result.Exists AndAlso Not rootReachable AndAlso
+                  result.RetryAttempts < retryLimit
+                Dim intervalMinutes = Math.Max(0, Math.Min(60,
+                    target.UnreachableRetryIntervalMinutes))
+                If intervalMinutes > 0 Then sleep(TimeSpan.FromMinutes(intervalMinutes))
+                result.RetryAttempts += 1
+                result.Exists = existsOf(target.Path)
+                rootReachable = result.Exists OrElse rootOf(target.Path)
+            End While
+
+            Dim latest As LatestFileInfo = Nothing
+            Dim previous As LatestFileInfo = Nothing
+            Dim zipProblem = ""
             If result.Exists Then
-                result.LastUpdate = FindLatestUpdate(target.Path)
+                FindLatestFiles(target.Path, latest, previous)
+                If latest IsNot Nothing Then
+                    result.LastUpdate = latest.LastWriteTime
+                    result.LatestFileSizeBytes = latest.SizeBytes
+                    If target.CheckZipIntegrity Then
+                        zipProblem = CheckZipIntegrity(latest.Path)
+                    End If
+                End If
+                If previous IsNot Nothing Then
+                    result.PreviousFileSizeBytes = previous.SizeBytes
+                End If
                 Dim space = GetDriveSpace(target.Path)
                 If space IsNot Nothing Then
                     result.TotalBytes = space.TotalBytes
@@ -130,7 +403,8 @@ Public Module BackupChecker
                 result.AgeDays = Math.Max(0.0, (now - result.LastUpdate.Value).TotalDays)
             End If
             result.Alerts = EvaluateAlerts(target, result.Exists,
-                                           result.LastUpdate, now, result.FreePercent)
+                                           result.LastUpdate, now, result.FreePercent,
+                                           rootReachable, latest, previous, zipProblem)
         Catch ex As Exception
             result.ErrorMessage = ex.Message
         End Try
@@ -191,6 +465,13 @@ Public Module BackupChecker
                        FormatBytes(result.TotalBytes.GetValueOrDefault()) &
                        " (" & FormatPercent(result.FreePercent.GetValueOrDefault()) & ")",
                        "(取得できません)"))
+                sb.AppendLine("  最新ファイルサイズ: " &
+                    If(result.LatestFileSizeBytes.HasValue,
+                       FormatBytes(result.LatestFileSizeBytes.Value) &
+                       If(result.PreviousFileSizeBytes.HasValue,
+                          " (前回 " & FormatBytes(result.PreviousFileSizeBytes.Value) & ")",
+                          ""),
+                       "(なし)"))
                 For Each alert In result.Alerts
                     sb.AppendLine("  ! " & alert.Message)
                 Next

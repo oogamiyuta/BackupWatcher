@@ -58,6 +58,13 @@ Public Module EditionGate
         End Get
     End Property
 
+    ''' <summary>Teams・Slack・DiscordへのWebhook通知(有料版のみ)。</summary>
+    Public ReadOnly Property CanWebhookNotify As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
     Public ReadOnly Property CanMailNotify As Boolean
         Get
             Return False
