@@ -71,8 +71,8 @@ Public Class MainForm
         _editionNotice = New Label With {
             .Dock = DockStyle.Fill, .AutoSize = True,
             .Text = If(EditionGate.IsPro, "",
-                       "無料版は監視先1か所までです。監視先無制限・Discord通知・" &
-                       "メール通知・容量履歴グラフは有料版の機能です。")}
+                       "無料版は監視先1か所までです。監視先無制限・Webhook通知" &
+                       "(Teams/Slack/Discord)・メール通知・容量履歴と枯渇予測は有料版の機能です。")}
         root.Controls.Add(_editionNotice, 0, 1)
 
         _grid.Dock = DockStyle.Fill
@@ -89,6 +89,7 @@ Public Class MainForm
         AddColumn("経過", 80)
         AddColumn("空き容量", 150)
         AddColumn("空き%", 70)
+        AddColumn("最新サイズ", 110)
         AddColumn("状態", 110)
         AddHandler _grid.CellDoubleClick, AddressOf OnEditTarget
         root.Controls.Add(_grid, 0, 2)
@@ -310,6 +311,7 @@ Public Class MainForm
             Dim ageText = "-"
             Dim freeText = "-"
             Dim percentText = "-"
+            Dim latestSizeText = "-"
             Dim statusText = If(target.Enabled, "未確認", "無効")
             If result IsNot Nothing Then
                 If result.LastUpdate.HasValue Then
@@ -326,10 +328,14 @@ Public Class MainForm
                     percentText = BackupChecker.FormatPercent(
                         result.FreePercent.GetValueOrDefault())
                 End If
+                If result.LatestFileSizeBytes.HasValue Then
+                    latestSizeText = BackupChecker.FormatBytes(
+                        result.LatestFileSizeBytes.Value)
+                End If
                 statusText = result.StatusText
             End If
             _grid.Rows.Add(target.Name, target.Path, lastUpdateText, ageText,
-                           freeText, percentText, statusText)
+                           freeText, percentText, latestSizeText, statusText)
         Next
     End Sub
 

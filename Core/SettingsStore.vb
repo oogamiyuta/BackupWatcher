@@ -69,6 +69,36 @@ Public Module SettingsStore
         If target.MinFreePercent < 0 OrElse target.MinFreePercent > 100 Then
             Return "空き容量しきい値は0〜100%で入力してください(0で無効)"
         End If
+        If target.ScheduleDays IsNot Nothing Then
+            For Each dayOfWeek In target.ScheduleDays
+                If dayOfWeek < 0 OrElse dayOfWeek > 6 Then
+                    Return "実行予定曜日が正しくありません"
+                End If
+            Next
+            If target.ScheduleDays.Count > 0 Then
+                Dim hour As Integer, minute As Integer
+                If Not BackupChecker.TryParseScheduleTime(
+                        target.ScheduleTime, hour, minute) Then
+                    Return "実行予定時刻はHH:mm形式で入力してください"
+                End If
+                If target.ScheduleGraceHours < 0 OrElse target.ScheduleGraceHours > 168 Then
+                    Return "許容遅延は0〜168時間で入力してください"
+                End If
+            End If
+        End If
+        If target.UnreachableRetryCount < 0 OrElse target.UnreachableRetryCount > 10 Then
+            Return "到達不可時の再試行回数は0〜10で入力してください"
+        End If
+        If target.UnreachableRetryIntervalMinutes < 0 OrElse
+           target.UnreachableRetryIntervalMinutes > 60 Then
+            Return "到達不可時の再試行間隔は0〜60分で入力してください"
+        End If
+        If target.MinLatestSizeBytes < 0 Then
+            Return "最小サイズは0以上で入力してください(0で無効)"
+        End If
+        If target.ShrinkThresholdPercent < 0 OrElse target.ShrinkThresholdPercent > 100 Then
+            Return "サイズ急減しきい値は0〜100%で入力してください(0で無効)"
+        End If
         Return ""
     End Function
 
